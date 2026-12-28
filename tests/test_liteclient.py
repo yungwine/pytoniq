@@ -5,6 +5,7 @@ import pytest
 import random
 
 import pytest_asyncio
+from pytoniq_core import begin_cell
 
 from pytoniq import LiteClient
 
@@ -64,3 +65,23 @@ async def test_get_method(client: LiteClient):
     result2 = await client.run_get_method_local(address='EQBvW8Z5huBkMJYdnfAEM5JqTNkuWX3diqYENkWsIL0XggGG', method='seqno',
                                                 stack=[])
     assert result2 == result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('trust_level', [1, 2])
+async def test_get_libraries_duplicates(trust_level: int, monkeypatch):
+    client = LiteClient('127.0.0.1', 0, 'LFnKVKTO+GYsOBrTH2xaVAGsOGEgSNGo0TRdDZmBeL4=', trust_level=trust_level)
+    lib_cell = begin_cell().store_uint(1, 32).end_cell()
+    lib = lib_cell.hash.hex()
+    fake_lib = '00' * 32
+
+    async def liteserver_request(method: str, data: dict):
+        assert method == 'getLibraries'
+        return {'result': [{'hash': lib, 'data': lib_cell.to_boc()}]}
+
+    monkeypatch.setattr(client, 'liteserver_request', liteserver_request)
+
+    res = await client.get_libraries([lib, fake_lib, lib, fake_lib, bytes(32)])
+    assert len(res) == 2
+    assert res[lib].hash == lib_cell.hash
+    assert res[fake_lib] is None
