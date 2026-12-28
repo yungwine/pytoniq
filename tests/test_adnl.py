@@ -1,10 +1,21 @@
 import asyncio
 import pytest
 
-from pytoniq.adnl.adnl import AdnlTransport, Node
+from pytoniq.adnl.adnl import AdnlTransport
+from pytoniq.adnl.dht import DhtClient
 
 
 adnl = AdnlTransport(timeout=3)
+
+
+async def connect_to_any(peers, connect):
+    for peer in peers:
+        try:
+            await connect(peer)
+            return peer
+        except asyncio.TimeoutError:
+            pass
+    pytest.fail('not enough alive nodes in the config')
 
 
 @pytest.mark.asyncio
@@ -13,9 +24,9 @@ async def test_connection():
     # start adnl receiving server
     await adnl.start()
 
-    # take peer from public config
-    peer = Node('144.76.36.181', 21533, "LFnKVKTO+GYsOBrTH2xaVAGsOGEgSNGo0TRdDZmBeL4=", adnl)
-    await adnl.connect_to_peer(peer)
+    # take peers from public config
+    peers = iter(DhtClient.from_mainnet_config(adnl).nodes_set)
+    peer = await connect_to_any(peers, adnl.connect_to_peer)
 
     # ask peer for something
     await peer.get_signed_address_list()
@@ -25,11 +36,8 @@ async def test_connection():
 
     await peer.disconnect()
 
-    # add another peer
-    peer = Node('5.161.60.160', 12485, "jXiLaOQz1HPayilWgBWhV9xJhUIqfU95t+KFKQPIpXg=", adnl)
-
-    # second way to connect to peer
-    await peer.connect()
+    # add another peer, second way to connect to peer
+    peer = await connect_to_any(peers, lambda p: p.connect())
 
     # 2 adnl channels
     print(adnl.channels)

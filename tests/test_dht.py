@@ -3,6 +3,7 @@ import pytest
 
 from pytoniq.adnl.adnl import AdnlTransport
 from pytoniq.adnl.dht import DhtClient, DhtNode
+from pytoniq.adnl.overlay import OverlayTransport
 
 
 adnl = AdnlTransport(timeout=5)
@@ -16,8 +17,8 @@ async def test_dht():
     logging.basicConfig(level=logging.DEBUG)
     await adnl.start()
 
-    foundation_adnl_addr = '516618cf6cbe9004f6883e742c9a2e3ca53ed02e3e36f4cef62a98ee1e449174'
-    resp = await client.find_value(key=DhtClient.get_dht_key_id(bytes.fromhex(foundation_adnl_addr)))
+    overlay_id = OverlayTransport.get_mainnet_overlay_id(workchain=-1)
+    resp = await client.find_value(key=client.get_dht_key_id_tl(overlay_id, name=b'nodes'))
     print(resp)
 
     assert resp['@type'] == 'dht.valueFound'
