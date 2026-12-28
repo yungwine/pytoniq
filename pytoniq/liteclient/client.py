@@ -1108,7 +1108,7 @@ class LiteClient:
 
         result = {lib['hash']: Cell.one_from_boc(lib['data']) for lib in libs}
         for lib in library_list:
-            if lib not in result:
+            if result.get(lib) is None:
                 result[lib] = None
                 continue
             if self.trust_level < 2:
