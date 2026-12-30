@@ -14,7 +14,7 @@ from .sync import choose_key_block, sync
 from .utils import init_mainnet_blocks, init_testnet_blocks
 from pytoniq_core.boc import Slice, Cell, begin_cell
 from pytoniq_core.proof.check_proof import check_block_header_proof, check_shard_proof, check_account_proof, check_proof, \
-    check_block_signatures, compute_validator_set
+    check_block_signatures, compute_validator_set, ProofError
 from pytoniq_core.boc.address import Address
 
 from pytoniq_core.crypto.ciphers import Server, Client, get_random, create_aes_ctr_cipher, aes_ctr_encrypt, aes_ctr_decrypt, get_shared_key
@@ -964,10 +964,23 @@ class LiteClient:
 
                 dest_proof = Cell.one_from_boc(step['dest_proof'])
                 config_proof = Cell.one_from_boc(step['config_proof'])
+                check_block_header_proof(config_proof[0], last_trusted.root_hash)
                 check_block_header_proof(dest_proof[0], to_block.root_hash)
 
                 block = Block.deserialize(config_proof[0].begin_parse())
                 dest_block = Block.deserialize(dest_proof[0].begin_parse())
+
+                if dest_block.info.seqno != to_block.seqno:
+                    raise ProofError('destination block seqno mismatch')
+                if dest_block.info.key_block != step['to_key_block']:
+                    raise ProofError('destination key block flag mismatch')
+
+                param_34 = ConfigParam34.deserialize(block.extra.custom.config.config[34])
+                param_28 = ConfigParam28.deserialize(block.extra.custom.config.config[28])
+
+                nodes = compute_validator_set(param_28, to_block, param_34.cur_validators)
+                check_block_signatures(nodes=nodes, signatures=step['signatures'], blk=to_block)
+
                 if self.last_key_block is None or block.info.seqno > self.last_key_block.seqno:
                     self.last_key_block = last_trusted
                 if step['to_key_block']:
@@ -978,11 +991,6 @@ class LiteClient:
                     if step['to_key_block']:
                         best_key, best_key_ts = choose_key_block(best_key, best_key_ts, to_block, dest_block.info.gen_utime)
 
-                param_34 = ConfigParam34.deserialize(block.extra.custom.config.config[34])
-                param_28 = ConfigParam28.deserialize(block.extra.custom.config.config[28])
-
-                nodes = compute_validator_set(param_28, to_block, param_34.cur_validators)
-                check_block_signatures(nodes=nodes, signatures=step['signatures']['signatures'], blk=to_block)
                 last_trusted = to_block
 
             else:  # blockLinkBack
