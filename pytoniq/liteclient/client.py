@@ -982,7 +982,7 @@ class LiteClient:
                 param_28 = ConfigParam28.deserialize(block.extra.custom.config.config[28])
 
                 nodes = compute_validator_set(param_28, to_block, param_34.cur_validators)
-                check_block_signatures(nodes=nodes, signatures=step['signatures']['signatures'], blk=to_block)
+                check_block_signatures(nodes=nodes, signatures=step['signatures'], blk=to_block)
                 last_trusted = to_block
 
             else:  # blockLinkBack
