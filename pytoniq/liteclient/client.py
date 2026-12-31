@@ -111,7 +111,7 @@ class LiteClient:
         """########### Get methods ###########"""
         self._block_states = {}  # block root hash : block state
         self.libs = {}  # library hash : library cell
-        self.configs = {}  # config hash : config cell
+        self.configs = {}  # key block seqno : config cell
 
     def encrypt(self, data: bytes) -> bytes:
         return aes_ctr_encrypt(self.enc_sipher, data)
@@ -581,14 +581,11 @@ class LiteClient:
 
         return VmStack.deserialize(Slice.one_from_boc(result['result']))
 
-    async def _get_config_cell(self, blk: BlockIdExt):
+    async def _get_config_cell(self, blk: BlockIdExt, state_hash: bytes):
         res = await self.liteserver_request('getConfigAll', {'mode': 0, 'id': blk.to_dict()})
         config_proof = Cell.one_from_boc(res['config_proof'])
-        shard = ShardStateUnsplit.deserialize(config_proof[0].begin_parse())
-        config = shard.custom.config.config
-        hm = HashMap(32, value_serializer=lambda src, dest: dest.store_ref(src.to_cell()))
-        hm.map = config
-        return hm.serialize()
+        check_proof(config_proof, state_hash)
+        return config_proof[0][3][1]  # masterchain_state_extra -> config
 
     @staticmethod
     def _find_libs(cell: Cell, libs: list):
@@ -629,18 +626,18 @@ class LiteClient:
         # set c7
 
         # get config
-        config = Cell.from_boc(mc_state_boc)[1][0][3][1]
-        assert config.type_ == 1  # pruned branch
-        config_hash = config.get_hash(0)
-        if config_hash not in self.configs:
-            self.configs[config_hash] = await self._get_config_cell(block)
+        mc_block, mc_state = Cell.from_boc(mc_state_boc or shard_state_boc)
+        info = Block.deserialize(mc_block[0].begin_parse()).info
+        key_block_seqno = info.seqno if info.key_block else info.prev_key_block_seqno
+        if key_block_seqno not in self.configs:
+            self.configs[key_block_seqno] = await self._get_config_cell(block, mc_state[0].get_hash(0))
         sstate = ShardStateUnsplit.deserialize(Cell.from_boc(shard_state_boc)[1][0].begin_parse())
         emulator.set_c7(
             address=address,
             unixtime=sstate.gen_utime,
             balance=account.account.storage.balance.grams,
             rand_seed_hex=get_random(32).hex(),
-            config=self.configs[config_hash]
+            config=self.configs[key_block_seqno]
         )
 
         # set libs
