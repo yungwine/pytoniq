@@ -21,6 +21,7 @@ class FakeLiteServer:
         self.drop_on_query = False
         self.silent = False
         self.writers = []
+        self.queries = 0
 
     async def start(self) -> LiteClient:
         self.server = await asyncio.start_server(self.serve, '127.0.0.1', 0)
@@ -54,6 +55,7 @@ class FakeLiteServer:
                 if query['@type'] == 'tcp.ping':
                     send(SCHEMAS.serialize(SCHEMAS.get_by_name('tcp.pong'), {'random_id': query['random_id']}))
                     continue
+                self.queries += 1
                 if self.drop_on_query:
                     return self.stop()
                 if self.silent:
@@ -142,3 +144,31 @@ async def test_lagging_peer(balancer):
 
     balancer._alive_peers = {0}
     assert (await balancer.get_time())['now'] == 1
+
+
+@pytest.mark.asyncio
+async def test_attempts_are_limited(balancer, monkeypatch):
+    attempts = 0
+
+    async def get_time(self):
+        nonlocal attempts
+        attempts += 1
+        balancer._alive_peers = {0, 1}  # peers are reconnected before the next attempt
+        await asyncio.sleep(0)
+        raise ConnectionResetError
+
+    monkeypatch.setattr(LiteClient, 'get_time', get_time)
+    with pytest.raises(BalancerError):
+        await asyncio.wait_for(balancer.get_time(), 1)
+    assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_no_retries_on_close(balancer, servers):
+    servers[0].silent = True
+    request = asyncio.create_task(balancer.get_time())
+    await asyncio.sleep(0.1)
+    await balancer.close_all()
+    with pytest.raises(BalancerError):
+        await asyncio.wait_for(request, 1)
+    assert servers[1].queries == 0

@@ -234,11 +234,7 @@ class LiteBalancer:
     async def execute_method(self, method_name_: str, *args, **kwargs) -> typing.Union[dict, typing.Any]:
         only_archive = kwargs.pop('only_archive', False)
         choose_random = kwargs.pop('choose_random', False)
-        retry = False
-        i = 0
-        while i < self.max_retries or retry:
-            retry = False
-
+        for _ in range(max(self.max_retries, self.peers_num)):
             if not len(self._alive_peers):
                 raise BalancerError(f'have no alive peers')
 
@@ -278,11 +274,10 @@ class LiteBalancer:
                 raise e
             except ConnectionError:  # if socket is dead we just try another peer and somewhere in future will reconnect to this one
                 self._alive_peers.discard(ind)
-                retry = True
                 continue
             finally:
                 self._current_req_num[ind] -= 1
-        raise asyncio.TimeoutError()
+        raise BalancerError('request failed on all peers')
 
     @staticmethod
     def _get_args(locals_: dict):
@@ -467,13 +462,14 @@ class LiteBalancer:
         raise exc  # raise last exception
 
     async def close_all(self):
+        while not self._checker.done():
+            self._checker.cancel()
+            await asyncio.sleep(0)
+        self._alive_peers.clear()
         for peer in self._peers:
             self._check_errors(peer)
             if peer.inited:
                 await peer.close()
-        self._checker.cancel()
-        while not self._checker.done():
-            await asyncio.sleep(0)
         self.inited = False
 
     async def close(self):
