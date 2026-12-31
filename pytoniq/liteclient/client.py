@@ -643,17 +643,18 @@ class LiteClient:
         # set libs
         libs = []
         self._find_libs(account.account.storage.state.state_init.code, libs)
-        libs = [i for i in libs if i.hex() not in self.libs]
-        if libs:
-            self.libs |= await self.get_libraries(libs)
+        missing_libs = [i for i in libs if i.hex() not in self.libs]
+        if missing_libs:
+            self.libs |= await self.get_libraries(missing_libs)
 
-        if libs and self.libs:
+        found_libs = {int(k, 16): v for k, v in self.libs.items() if v is not None}
+        if libs and found_libs:
             def value_serializer(src: Cell, dest: Builder):
                 if src is not None:
                     dest.store_uint(0, 2).store_ref(src).store_maybe_ref(None)
 
             hm = HashMap(256, value_serializer=value_serializer)
-            hm.map = {int(k, 16): v for k, v in self.libs.items() if v is not None}
+            hm.map = found_libs
             emulator.set_libraries(hm.serialize())
 
         # todo set prev blocks info
