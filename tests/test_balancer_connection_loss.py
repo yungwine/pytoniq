@@ -19,6 +19,7 @@ class FakeLiteServer:
         self.key = Client(Client.generate_ed25519_private_key())
         self.now = now
         self.drop_on_query = False
+        self.silent = False
         self.writers = []
 
     async def start(self) -> LiteClient:
@@ -55,6 +56,8 @@ class FakeLiteServer:
                     continue
                 if self.drop_on_query:
                     return self.stop()
+                if self.silent:
+                    continue
                 answer = SCHEMAS.serialize(SCHEMAS.get_by_name('liteServer.currentTime'), {'now': self.now})
                 send(SCHEMAS.serialize(SCHEMAS.get_by_name('adnl.message.answer'),
                                        {'query_id': bytes.fromhex(query['query_id'])[::-1], 'answer': answer}))
@@ -117,3 +120,25 @@ async def test_archive_connection_lost(balancer, servers):
     balancer._archival_peers = {0}
     with pytest.raises(BalancerError):
         await balancer.get_time(only_archive=True)
+
+
+@pytest.mark.asyncio
+async def test_archive_timeout(balancer, servers):
+    balancer._archival_peers = {0}
+    balancer._peers[0].timeout = 0.1
+    servers[0].silent = True
+    with pytest.raises(BalancerError):
+        await asyncio.wait_for(balancer.get_time(only_archive=True), 1)
+
+
+@pytest.mark.asyncio
+async def test_lagging_peer(balancer):
+    balancer._archival_peers = {0}
+    balancer._mc_blocks = {0: 99, 1: 100, 2: 100, 3: 100}
+    assert (await balancer.get_time(only_archive=True))['now'] == 1
+    assert (await balancer.get_time())['now'] == 2
+    for _ in range(10):
+        assert (await balancer.get_time(choose_random=True))['now'] == 2
+
+    balancer._alive_peers = {0}
+    assert (await balancer.get_time())['now'] == 1

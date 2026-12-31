@@ -81,7 +81,6 @@ class LiteBalancer:
                 self._alive_peers.add(i)
         await self._find_archives()
         self._checker = asyncio.create_task(self._check_peers())
-        self._delete_unsync_peers()
         self.inited = True
 
     async def _find_archives(self):
@@ -150,7 +149,6 @@ class LiteBalancer:
         while True:
             await asyncio.sleep(3)
             for i, client in enumerate(self._peers):
-                self._delete_unsync_peers()
                 client: LiteClient
                 if client.inited:
                     if self._check_errors(client):
@@ -175,16 +173,16 @@ class LiteBalancer:
     async def connect(self):
         raise BalancerError(f'Use start_up()')
 
-    def _build_priority_list(self, only_archive: bool = False, dead_peers: typing.AbstractSet[int] = frozenset()):
+    def _build_priority_list(self, only_archive: bool = False):
         sorted_peers = sorted(
-            list(self._alive_peers) if not only_archive else list(self._archival_peers - dead_peers),
+            self._get_available_peers(only_archive),
             key=lambda e: (self._mc_blocks.get(e, 0), -self._av_resp_time.get(e, self.timeout * 1000)),
             reverse=True
         )  # first peers are with biggest masterchain seqno and lowest avg time response
         return sorted_peers
 
-    def _choose_peer(self, only_archive: bool = False, dead_peers: typing.AbstractSet[int] = frozenset()):
-        peers = self._build_priority_list(only_archive, dead_peers)
+    def _choose_peer(self, only_archive: bool = False):
+        peers = self._build_priority_list(only_archive)
         min_req = float('inf')
         for p in peers:
             peer_req = self._current_req_num.get(p, 0)
@@ -226,17 +224,17 @@ class LiteBalancer:
             return 0
         return seqnos[len(seqnos) * 2 // 3]  # block that knows at least 2/3 liteservers
 
-    def _delete_unsync_peers(self):
+    def _get_available_peers(self, only_archive: bool = False) -> typing.Set[int]:
+        if only_archive:
+            return self._archival_peers & self._alive_peers
         cons_block = self._find_consensus_block()
-        for i in list(self._alive_peers):
-            if self._mc_blocks.get(i, 0) < cons_block:
-                self._alive_peers.discard(i)
+        synced_peers = {i for i in self._alive_peers if self._mc_blocks.get(i, 0) >= cons_block}
+        return synced_peers or self._alive_peers
 
     async def execute_method(self, method_name_: str, *args, **kwargs) -> typing.Union[dict, typing.Any]:
         only_archive = kwargs.pop('only_archive', False)
         choose_random = kwargs.pop('choose_random', False)
         retry = False
-        dead_peers = set()
         i = 0
         while i < self.max_retries or retry:
             retry = False
@@ -247,16 +245,16 @@ class LiteBalancer:
             if only_archive and choose_random:
                 raise BalancerError('Currently you cant execute method for both random and archive peer')
 
-            if only_archive and not self._archival_peers - dead_peers:
+            if only_archive and not self._get_available_peers(only_archive):
                 await self._find_archives()  # give one more chance to find
-                if not self._archival_peers - dead_peers:
+                if not self._get_available_peers(only_archive):
                     raise BalancerError(f'have no alive archive peers')
 
             self._update_mc_seqnos()
             if choose_random:
-                ind = random.choice(list(self._alive_peers))
+                ind = random.choice(list(self._get_available_peers()))
             else:
-                ind = self._choose_peer(only_archive, dead_peers)
+                ind = self._choose_peer(only_archive)
             peer: LiteClient = self._peers[ind]
 
             peer_meth = getattr(peer, method_name_, None)
@@ -280,7 +278,6 @@ class LiteBalancer:
                 raise e
             except ConnectionError:  # if socket is dead we just try another peer and somewhere in future will reconnect to this one
                 self._alive_peers.discard(ind)
-                dead_peers.add(ind)
                 retry = True
                 continue
             finally:
