@@ -175,16 +175,16 @@ class LiteBalancer:
     async def connect(self):
         raise BalancerError(f'Use start_up()')
 
-    def _build_priority_list(self, only_archive: bool = False):
+    def _build_priority_list(self, only_archive: bool = False, dead_peers: typing.AbstractSet[int] = frozenset()):
         sorted_peers = sorted(
-            list(self._alive_peers) if not only_archive else list(self._archival_peers),
+            list(self._alive_peers) if not only_archive else list(self._archival_peers - dead_peers),
             key=lambda e: (self._mc_blocks.get(e, 0), -self._av_resp_time.get(e, self.timeout * 1000)),
             reverse=True
         )  # first peers are with biggest masterchain seqno and lowest avg time response
         return sorted_peers
 
-    def _choose_peer(self, only_archive: bool = False):
-        peers = self._build_priority_list(only_archive)
+    def _choose_peer(self, only_archive: bool = False, dead_peers: typing.AbstractSet[int] = frozenset()):
+        peers = self._build_priority_list(only_archive, dead_peers)
         min_req = float('inf')
         for p in peers:
             peer_req = self._current_req_num.get(p, 0)
@@ -236,6 +236,7 @@ class LiteBalancer:
         only_archive = kwargs.pop('only_archive', False)
         choose_random = kwargs.pop('choose_random', False)
         retry = False
+        dead_peers = set()
         i = 0
         while i < self.max_retries or retry:
             retry = False
@@ -246,16 +247,16 @@ class LiteBalancer:
             if only_archive and choose_random:
                 raise BalancerError('Currently you cant execute method for both random and archive peer')
 
-            if only_archive and not len(self._archival_peers):
+            if only_archive and not self._archival_peers - dead_peers:
                 await self._find_archives()  # give one more chance to find
-                if not len(self._archival_peers):
+                if not self._archival_peers - dead_peers:
                     raise BalancerError(f'have no alive archive peers')
 
             self._update_mc_seqnos()
             if choose_random:
                 ind = random.choice(list(self._alive_peers))
             else:
-                ind = self._choose_peer(only_archive)
+                ind = self._choose_peer(only_archive, dead_peers)
             peer: LiteClient = self._peers[ind]
 
             peer_meth = getattr(peer, method_name_, None)
@@ -279,6 +280,7 @@ class LiteBalancer:
                 raise e
             except ConnectionError:  # if socket is dead we just try another peer and somewhere in future will reconnect to this one
                 self._alive_peers.discard(ind)
+                dead_peers.add(ind)
                 retry = True
                 continue
             finally:

@@ -1,0 +1,119 @@
+import asyncio
+import base64
+import hashlib
+
+import pytest
+import pytest_asyncio
+from pytoniq_core.crypto.ciphers import Client, Server, aes_ctr_decrypt, aes_ctr_encrypt, create_aes_ctr_cipher, get_shared_key
+from pytoniq_core.tl.generator import TlGenerator
+
+from pytoniq.liteclient import BalancerError, LiteBalancer, LiteClient
+
+SCHEMAS = TlGenerator.with_default_schemas().generate()
+
+
+class FakeLiteServer:
+    """Answers every query with `now`"""
+
+    def __init__(self, now: int):
+        self.key = Client(Client.generate_ed25519_private_key())
+        self.now = now
+        self.drop_on_query = False
+        self.writers = []
+
+    async def start(self) -> LiteClient:
+        self.server = await asyncio.start_server(self.serve, '127.0.0.1', 0)
+        port = self.server.sockets[0].getsockname()[1]
+        return LiteClient('127.0.0.1', port, base64.b64encode(self.key.ed25519_public.encode()).decode(), timeout=3)
+
+    def stop(self):
+        self.server.close()
+        for writer in self.writers:
+            writer.transport.abort()
+
+    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self.writers.append(writer)
+        handshake = await reader.readexactly(256)
+        checksum = handshake[64:96]
+        key = get_shared_key(self.key.x25519_private.encode(), Server('', 0, handshake[32:64]).x25519_public.encode())
+        rand = aes_ctr_decrypt(create_aes_ctr_cipher(key[:16] + checksum[16:], checksum[:4] + key[20:]), handshake[96:])
+        assert hashlib.sha256(rand).digest() == checksum
+        encryptor = create_aes_ctr_cipher(rand[:32], rand[64:80])
+        decryptor = create_aes_ctr_cipher(rand[32:64], rand[80:96])
+
+        def send(data: bytes):
+            writer.write(aes_ctr_encrypt(encryptor, LiteClient.serialize_packet(data)))
+
+        send(b'')
+        try:
+            while True:
+                length = int.from_bytes(aes_ctr_decrypt(decryptor, await reader.readexactly(4)), 'little')
+                packet = aes_ctr_decrypt(decryptor, await reader.readexactly(length))
+                query = SCHEMAS.deserialize(packet[32:-32])[0]
+                if query['@type'] == 'tcp.ping':
+                    send(SCHEMAS.serialize(SCHEMAS.get_by_name('tcp.pong'), {'random_id': query['random_id']}))
+                    continue
+                if self.drop_on_query:
+                    return self.stop()
+                answer = SCHEMAS.serialize(SCHEMAS.get_by_name('liteServer.currentTime'), {'now': self.now})
+                send(SCHEMAS.serialize(SCHEMAS.get_by_name('adnl.message.answer'),
+                                       {'query_id': bytes.fromhex(query['query_id'])[::-1], 'answer': answer}))
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+
+
+@pytest.fixture
+def servers():
+    return [FakeLiteServer(now=1), FakeLiteServer(now=2)]
+
+
+@pytest_asyncio.fixture
+async def balancer(servers, monkeypatch):
+    async def update_last_blocks(self):
+        pass
+
+    async def block_updater(self):
+        await asyncio.sleep(100)
+
+    async def check_archive(peer):
+        return False
+
+    monkeypatch.setattr(LiteClient, 'update_last_blocks', update_last_blocks)
+    monkeypatch.setattr(LiteClient, 'block_updater', block_updater)
+    monkeypatch.setattr(LiteBalancer, 'check_archive', staticmethod(check_archive))
+    balancer = LiteBalancer([await server.start() for server in servers], timeout=3)
+    await balancer.start_up()
+    balancer._av_resp_time = {0: 1, 1: 100}  # the first peer is preferred
+    assert (await balancer.get_time())['now'] == 1
+    yield balancer
+    await balancer.close_all()
+    for server in servers:
+        server.stop()
+
+
+@pytest.mark.asyncio
+async def test_connection_lost_during_request(balancer, servers):
+    servers[0].drop_on_query = True
+    results = await asyncio.wait_for(asyncio.gather(*[balancer.get_time() for _ in range(5)]), 2)
+    assert [result['now'] for result in results] == [2] * 5
+
+
+@pytest.mark.asyncio
+async def test_connection_lost_before_request(balancer, servers):
+    servers[0].stop()
+    await asyncio.sleep(0.1)
+    assert balancer.alive_peers_num == 2
+    assert (await balancer.get_time())['now'] == 2
+    assert balancer.alive_peers_num == 1
+
+
+@pytest.mark.asyncio
+async def test_archive_connection_lost(balancer, servers):
+    balancer._archival_peers = {0, 1}
+    servers[0].stop()
+    await asyncio.sleep(0.1)
+    assert (await balancer.get_time(only_archive=True))['now'] == 2
+
+    balancer._archival_peers = {0}
+    with pytest.raises(BalancerError):
+        await balancer.get_time(only_archive=True)

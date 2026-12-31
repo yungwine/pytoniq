@@ -35,6 +35,10 @@ class LiteClientError(Exception):
     pass
 
 
+class LiteClientConnectionError(LiteClientError, ConnectionError):
+    pass
+
+
 class LiteServerError(LiteClientError):
     def __init__(self, code, message):
         self.code = code
@@ -134,6 +138,8 @@ class LiteClient:
         return future
 
     async def send_and_encrypt(self, data: bytes, qid: str) -> asyncio.Future:
+        if self.writer is None or self._closing:
+            raise LiteClientConnectionError('Connection is closed')
         future = self.loop.create_future()
         self.writer.write(self.encrypt(data))
         await self._drain()
@@ -196,7 +202,7 @@ class LiteClient:
                 if fut and not fut.done():
                     fut: asyncio.Future
                     # fut.cancel()
-                    fut.set_exception(LiteClientError('Connection is closed'))
+                    fut.set_exception(LiteClientConnectionError('Connection is closed'))
             self.tasks.clear()
 
     async def connect(self) -> None:
