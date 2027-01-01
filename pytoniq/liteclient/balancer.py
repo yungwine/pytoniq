@@ -28,6 +28,7 @@ class _PeerStats:
 class LiteBalancer:
 
     MAX_ANSWER_ERRORS = 3  # peers to ask before an error from a liteserver or a wrong answer is raised
+    MIN_ATTEMPTS = 3
     MAX_IGNORE_TIME = 30
     ARCHIVE_CHECK_INTERVAL = 3600
 
@@ -92,7 +93,12 @@ class LiteBalancer:
                 attempts.append(peer.start(sync_lock))
             await asyncio.wait(attempts, timeout=3)
             if not self._alive_peers:
-                await self._wait_for_changes(self.timeout)
+                # the first sync with trust level 0 takes about a minute, the other peers use its result
+                while not self._alive_peers and not all(attempt.done() for attempt in attempts):
+                    await self._wait_for_changes(1)
+                if not self._alive_peers:
+                    await self._wait_for_changes(self.timeout)
+                await asyncio.wait(attempts, timeout=3)
             await self._find_archives()
             self._checker = asyncio.create_task(self._check_archives())
         except BaseException:
@@ -111,6 +117,10 @@ class LiteBalancer:
             await asyncio.wait({waiter}, timeout=timeout)
         finally:
             waiter.cancel()
+
+    def _can_find_archive(self) -> bool:
+        return not self._alive_peers or any(stats.archive or stats.archive is None and peer.healthy
+                                            for stats, peer in zip(self._stats, self._peers))
 
     async def _find_archives(self):
         now = asyncio.get_running_loop().time()
@@ -202,14 +212,14 @@ class LiteBalancer:
         errors = []  # answers of the peers, the first one is raised if nobody succeeds
         error = None
         wait_until = loop.time() + self.timeout
-        for _ in range(self.max_retries * self.peers_num):
+        for _ in range(max(self.max_retries * self.peers_num, self.MIN_ATTEMPTS)):
             ind = self._choose_peer(tried, only_archive, bool(errors), choose_random)
             while ind is None:
                 if not self.inited:
                     raise BalancerError('The balancer is closed')
                 if errors:
                     raise errors[0]
-                if loop.time() >= wait_until or only_archive and all(stats.archive is False for stats in self._stats):
+                if loop.time() >= wait_until or only_archive and not self._can_find_archive():
                     raise BalancerError(f'have no alive{" archive" if only_archive else ""} peers') from error
                 await self._wait_for_changes(wait_until - loop.time())
                 ind = self._choose_peer(tried, only_archive, False, choose_random)

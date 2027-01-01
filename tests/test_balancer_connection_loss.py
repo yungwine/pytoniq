@@ -175,7 +175,7 @@ async def test_attempts_are_limited(balancer, monkeypatch):
     monkeypatch.setattr(LiteClient, 'get_time', get_time)
     with pytest.raises(BalancerError):
         await asyncio.wait_for(balancer.get_time(), 1)
-    assert attempts == 2
+    assert attempts == 3
 
 
 @pytest.mark.asyncio
