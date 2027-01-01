@@ -115,6 +115,7 @@ class LiteClient:
         """########### Get methods ###########"""
         self.libs = {}  # library hash : library cell
         self.configs = {}  # key block seqno : config cell
+        self._shared_requests: typing.Dict[typing.Any, asyncio.Task] = {}
 
     def encrypt(self, data: bytes) -> bytes:
         return aes_ctr_encrypt(self.enc_sipher, data)
@@ -598,6 +599,19 @@ class LiteClient:
         check_proof(config_proof, state_hash)
         return config_proof[0][3][1]  # masterchain_state_extra -> config
 
+    async def _share_request(self, key: typing.Any, method: typing.Callable, *args):
+        task = self._shared_requests.get(key)
+        if task is None:
+            def on_done(t: asyncio.Task):
+                self._shared_requests.pop(key, None)
+                if not t.cancelled():
+                    t.exception()  # mark as retrieved
+
+            task = asyncio.create_task(method(*args))
+            task.add_done_callback(on_done)
+            self._shared_requests[key] = task
+        return await asyncio.shield(task)
+
     @staticmethod
     def _find_libs(cell: Cell, libs: list):
         if cell.type_ == 2:
@@ -620,7 +634,8 @@ class LiteClient:
             raise ImportError('pytvm is required to run get method locally. Use `pip install "pytoniq[tvm]"` or `pip install pytvm`')
         if isinstance(address, Address):
             address = address.to_str()
-        _, account, proofs = await self._get_account_state_with_proofs(address, block)
+        _, account, proofs = await self._share_request(
+            ('account', Address(address), block), self._get_account_state_with_proofs, address, block)
         if account is None or account.account.storage.state.type_ != 'account_active':
             raise RunGetMethodError(address=address, method=method, exit_code=-256)
         shard_state_boc, mc_state_boc = proofs
@@ -636,7 +651,8 @@ class LiteClient:
         info = Block.deserialize(mc_block[0].begin_parse()).info
         key_block_seqno = info.seqno if info.key_block else info.prev_key_block_seqno
         if key_block_seqno not in self.configs:
-            self.configs[key_block_seqno] = await self._get_config_cell(block, mc_state[0].get_hash(0))
+            self.configs[key_block_seqno] = await self._share_request(
+                ('config', key_block_seqno), self._get_config_cell, block, mc_state[0].get_hash(0))
         sstate = ShardStateUnsplit.deserialize(Cell.from_boc(shard_state_boc)[1][0].begin_parse())
         emulator.set_c7(
             address=address,
@@ -651,7 +667,7 @@ class LiteClient:
         self._find_libs(account.account.storage.state.state_init.code, libs)
         missing_libs = [i for i in libs if i.hex() not in self.libs]
         if missing_libs:
-            self.libs |= await self.get_libraries(missing_libs)
+            self.libs |= await self._share_request(('libs', *missing_libs), self.get_libraries, missing_libs)
 
         found_libs = {int(k, 16): v for k, v in self.libs.items() if v is not None}
         if libs and found_libs:
