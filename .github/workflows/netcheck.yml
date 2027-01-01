@@ -1,0 +1,29 @@
+name: Network check
+
+on:
+  push:
+    branches: [ "check-liteclient" ]
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [ ".", "pytoniq==0.1.44" ]
+        args: [ "mainnet 1", "testnet 1", "mainnet 0" ]
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    - run: pip install --no-cache-dir "${{ matrix.version }}"
+    - run: |
+        cp netcheck/soak.py $RUNNER_TEMP && cd $RUNNER_TEMP
+        python -u -W ignore soak.py ${{ matrix.args }} 30
+    - if: always()
+      run: tail -c 3000 $RUNNER_TEMP/soak.log
