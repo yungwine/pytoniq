@@ -113,7 +113,6 @@ class LiteClient:
         self.ls_query_sch = self.schemas.get_by_name('liteServer.query')
 
         """########### Get methods ###########"""
-        self._block_states = {}  # block root hash : block state
         self.libs = {}  # library hash : library cell
         self.configs = {}  # key block seqno : config cell
 
@@ -507,6 +506,13 @@ class LiteClient:
     async def raw_get_account_state(self, address: typing.Union[str, Address],
                                     block: typing.Optional[BlockIdExt] = None
                                     ) -> typing.Tuple[typing.Optional[Account], typing.Optional[ShardAccount]]:
+        account, shard_account, _ = await self._get_account_state_with_proofs(address, block)
+        return account, shard_account
+
+    async def _get_account_state_with_proofs(self, address: typing.Union[str, Address],
+                                             block: typing.Optional[BlockIdExt] = None
+                                             ) -> typing.Tuple[typing.Optional[Account], typing.Optional[ShardAccount],
+                                                               typing.Optional[typing.Tuple[bytes, bytes]]]:
         trusted = False
         if block is None or block == self.last_mc_block:
             block = self.last_mc_block
@@ -519,7 +525,7 @@ class LiteClient:
         result = await self.liteserver_request('getAccountState', data)
         shrd_blk = BlockIdExt.from_dict(result['shardblk'])
         if not result['state']:
-            return None, None  # account_none$0 = Account;
+            return None, None, None  # account_none$0 = Account;
 
         account_state_root = Cell.one_from_boc(result['state'])
 
@@ -527,13 +533,12 @@ class LiteClient:
             check_shard_proof(shard_proof=result['shard_proof'], blk=block, shrd_blk=shrd_blk)
             if not trusted and not self.trust_level:
                 await self.get_mc_block_proof(known_block=self.last_key_block, target_block=block)
-        if address.hash_part in self._block_states:
-            self._block_states[address.hash_part] = (result['proof'], result['shard_proof'])
         shard_account = check_account_proof(proof=result['proof'], shrd_blk=shrd_blk, address=address, account_state_root=account_state_root, return_account_descr=True)
         account = Account.deserialize(account_state_root.begin_parse())
         full_shard_account_cell = begin_cell().store_bytes(shard_account.cell.begin_parse().load_bytes(40)).store_ref(account_state_root).end_cell()
 
-        return account, ShardAccount.deserialize(full_shard_account_cell.begin_parse())
+        shard_account = ShardAccount.deserialize(full_shard_account_cell.begin_parse())
+        return account, shard_account, (result['proof'], result['shard_proof'])
 
     async def get_account_state(self, address: typing.Union[str, Address]) -> SimpleAccount:
         """
@@ -615,12 +620,7 @@ class LiteClient:
             raise ImportError('pytvm is required to run get method locally. Use `pip install "pytoniq[tvm]"` or `pip install pytvm`')
         if isinstance(address, Address):
             address = address.to_str()
-        hash_part = Address(address).hash_part
-        self._block_states[hash_part] = None
-        try:
-            _, account = await self.raw_get_account_state(address, block)
-        finally:
-            shard_state_boc, mc_state_boc = self._block_states.pop(hash_part)
+        _, account, (shard_state_boc, mc_state_boc) = await self._get_account_state_with_proofs(address, block)
         state = account.account.storage.state
         if state.type_ != 'account_active':
             raise RunGetMethodError(address=address, method=method, exit_code=-256)

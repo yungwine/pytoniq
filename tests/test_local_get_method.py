@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 from pytoniq_core import Address, Cell, HashMap, begin_cell
 from pytoniq_core.boc import Builder
@@ -153,3 +155,14 @@ async def test_unknown_library(client, server):
     server.libraries = []
     with pytest.raises(RunGetMethodError):
         await client.run_get_method_local(ADDRESS, 'config', [])
+
+
+@pytest.mark.asyncio
+async def test_parallel_calls(client, server, monkeypatch):
+    async def request(method: str, data: dict):
+        await asyncio.sleep(0)
+        return await server.request(method, data)
+
+    monkeypatch.setattr(client, 'liteserver_request', request)
+    results = await asyncio.gather(*[client.run_get_method_local(ADDRESS, 'config', []) for _ in range(3)])
+    assert [result[0].hash for result in results] == [CONFIG.hash] * 3
