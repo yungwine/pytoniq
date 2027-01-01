@@ -5,11 +5,16 @@ import hashlib
 import pytest
 import pytest_asyncio
 from pytoniq_core.crypto.ciphers import Client, Server, aes_ctr_decrypt, aes_ctr_encrypt, create_aes_ctr_cipher, get_shared_key
+from pytoniq_core.tl.block import BlockIdExt
 from pytoniq_core.tl.generator import TlGenerator
 
-from pytoniq.liteclient import BalancerError, LiteBalancer, LiteClient
+from pytoniq.liteclient import BalancerError, LiteBalancer, LiteClient, LiteClientConnectionError
 
 SCHEMAS = TlGenerator.with_default_schemas().generate()
+
+
+def block(seqno: int) -> BlockIdExt:
+    return BlockIdExt(-1, None, seqno, bytes(32), bytes(32))
 
 
 class FakeLiteServer:
@@ -74,26 +79,36 @@ def servers():
 
 @pytest_asyncio.fixture
 async def balancer(servers, monkeypatch):
-    async def update_last_blocks(self):
-        pass
+    async def get_trusted_last_mc_block(self):
+        return block(1)
 
-    async def block_updater(self):
+    async def set_last_block(self, last_block):
+        self.last_mc_block = last_block
+
+    async def follow_blocks(self):
+        self._set_healthy(True)
         await asyncio.sleep(100)
 
     async def check_archive(peer):
         return False
 
-    monkeypatch.setattr(LiteClient, 'update_last_blocks', update_last_blocks)
-    monkeypatch.setattr(LiteClient, 'block_updater', block_updater)
+    monkeypatch.setattr(LiteClient, 'get_trusted_last_mc_block', get_trusted_last_mc_block)
+    monkeypatch.setattr(LiteClient, '_set_last_block', set_last_block)
+    monkeypatch.setattr(LiteClient, '_follow_blocks', follow_blocks)
     monkeypatch.setattr(LiteBalancer, 'check_archive', staticmethod(check_archive))
     balancer = LiteBalancer([await server.start() for server in servers], timeout=3)
     await balancer.start_up()
-    balancer._av_resp_time = {0: 1, 1: 100}  # the first peer is preferred
+    balancer._peers[0].latency, balancer._peers[1].latency = 0.001, 1  # the first peer is preferred
     assert (await balancer.get_time())['now'] == 1
     yield balancer
     await balancer.close_all()
     for server in servers:
         server.stop()
+
+
+def set_archives(balancer: LiteBalancer, *indexes: int):
+    for i, stats in enumerate(balancer._stats):
+        stats.archive = i in indexes
 
 
 @pytest.mark.asyncio
@@ -107,27 +122,27 @@ async def test_connection_lost_during_request(balancer, servers):
 async def test_connection_lost_before_request(balancer, servers):
     servers[0].stop()
     await asyncio.sleep(0.1)
-    assert balancer.alive_peers_num == 2
+    assert balancer.alive_peers_num == 1
     assert (await balancer.get_time())['now'] == 2
     assert balancer.alive_peers_num == 1
 
 
 @pytest.mark.asyncio
 async def test_archive_connection_lost(balancer, servers):
-    balancer._archival_peers = {0, 1}
+    set_archives(balancer, 0, 1)
     servers[0].stop()
     await asyncio.sleep(0.1)
     assert (await balancer.get_time(only_archive=True))['now'] == 2
 
-    balancer._archival_peers = {0}
+    set_archives(balancer, 0)
     with pytest.raises(BalancerError):
         await balancer.get_time(only_archive=True)
 
 
 @pytest.mark.asyncio
 async def test_archive_timeout(balancer, servers):
-    balancer._archival_peers = {0}
-    balancer._peers[0].timeout = 0.1
+    set_archives(balancer, 0)
+    balancer.timeout = balancer._peers[0].timeout = 0.1
     servers[0].silent = True
     with pytest.raises(BalancerError):
         await asyncio.wait_for(balancer.get_time(only_archive=True), 1)
@@ -135,14 +150,15 @@ async def test_archive_timeout(balancer, servers):
 
 @pytest.mark.asyncio
 async def test_lagging_peer(balancer):
-    balancer._archival_peers = {0}
-    balancer._mc_blocks = {0: 99, 1: 100, 2: 100, 3: 100}
+    set_archives(balancer, 0)
+    balancer._peers[1].last_mc_block = block(2)
+    balancer._find_consensus_block = lambda: 2
     assert (await balancer.get_time(only_archive=True))['now'] == 1
     assert (await balancer.get_time())['now'] == 2
     for _ in range(10):
         assert (await balancer.get_time(choose_random=True))['now'] == 2
 
-    balancer._alive_peers = {0}
+    balancer._peers[1].healthy = False
     assert (await balancer.get_time())['now'] == 1
 
 
@@ -153,9 +169,8 @@ async def test_attempts_are_limited(balancer, monkeypatch):
     async def get_time(self):
         nonlocal attempts
         attempts += 1
-        balancer._alive_peers = {0, 1}  # peers are reconnected before the next attempt
-        await asyncio.sleep(0)
-        raise ConnectionResetError
+        self.connections_num += 1  # the peer is reconnected before the next attempt
+        raise LiteClientConnectionError
 
     monkeypatch.setattr(LiteClient, 'get_time', get_time)
     with pytest.raises(BalancerError):

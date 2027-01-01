@@ -1,15 +1,16 @@
-import base64
-import hashlib
-import logging
 import asyncio
+import base64
+import logging
+import random
 import socket
 import struct
 import typing
-from contextlib import suppress
 
 import requests
 from pytoniq_core import HashMap, Builder
 
+from .connection import LiteConnection, serialize_packet
+from .errors import LiteClientError, LiteClientConnectionError, LiteServerError, RunGetMethodError
 from .sync import choose_key_block, sync
 from .utils import init_mainnet_blocks, init_testnet_blocks
 from pytoniq_core.boc import Slice, Cell, begin_cell
@@ -17,7 +18,7 @@ from pytoniq_core.proof.check_proof import check_block_header_proof, check_shard
     check_block_signatures, compute_validator_set, ProofError
 from pytoniq_core.boc.address import Address
 
-from pytoniq_core.crypto.ciphers import Server, Client, get_random, create_aes_ctr_cipher, aes_ctr_encrypt, aes_ctr_decrypt, get_shared_key
+from pytoniq_core.crypto.ciphers import Server, Client, get_random
 from pytoniq_core.crypto.crc import crc16
 
 from pytoniq_core.tl.generator import TlGenerator, TlSchema
@@ -31,30 +32,14 @@ from pytoniq_core.tlb.block import Block, ShardDescr, BinTree, ShardStateUnsplit
 from pytoniq_core.tlb.account import Account, SimpleAccount, ShardAccount, AccountBlock
 
 
-class LiteClientError(Exception):
-    pass
-
-
-class LiteClientConnectionError(LiteClientError, ConnectionError):
-    pass
-
-
-class LiteServerError(LiteClientError):
-    def __init__(self, code, message):
-        self.code = code
-        self.message = message
-        super().__init__(f'Liteserver crashed with {code} code. Message: {message}')
-
-
-class RunGetMethodError(LiteClientError):
-    def __init__(self, address: typing.Any, method: typing.Any, exit_code: int):
-        self.address = address
-        self.method = method
-        self.exit_code = exit_code
-        super().__init__(f'Get method "{method}" for account {address} returned exit code {exit_code}')
-
-
 class LiteClient:
+
+    MIN_RECONNECT_DELAY = 0.5
+    MAX_RECONNECT_DELAY = 30
+    UNHEALTHY_AFTER = 5  # seconds without a successful update of the last block
+    RECONNECT_AFTER = 60
+    WAIT_BLOCK_MS = 5000
+    MAX_LAG = 100  # a server may return an older block after reconnect, keep the known one
 
     def __init__(self,
                  host: str,  # ipv4 host
@@ -70,9 +55,6 @@ class LiteClient:
         """
 
         """########### init ###########"""
-        self.tasks = {}
-        self.inited = False
-        self._closing = False
         self.logger = logging.getLogger(self.__class__.__name__)
         self.timeout = timeout
 
@@ -88,18 +70,18 @@ class LiteClient:
         """########### crypto ###########"""
         self.server = Server(host, port, base64.b64decode(server_pub_key))
         self.client = Client(Client.generate_ed25519_private_key())
-        self.enc_sipher = None
-        self.dec_sipher = None
 
         """########### connection ###########"""
-        self.reader: asyncio.StreamReader = None
-        self.writer: asyncio.StreamWriter = None
-        self.loop: asyncio.AbstractEventLoop = None
-        self.delta = 0.02  # listen delay
-
-        self.listener: asyncio.Task = None
-        self.pinger: asyncio.Task = None
-        self.updater: asyncio.Task = None
+        self.healthy = False  # the connection is open and new blocks are coming
+        self.latency: typing.Optional[float] = None  # moving average in seconds
+        self.connections_num = 0
+        self.wait_for_connection = True  # wait up to `timeout` if the connection is being restored
+        self.on_state_change: typing.Optional[typing.Callable[['LiteClient'], None]] = None
+        self._connection: typing.Optional[LiteConnection] = None
+        self._connected: typing.Optional[asyncio.Event] = None
+        self._runner: typing.Optional[asyncio.Task] = None
+        self._first_attempt: typing.Optional[asyncio.Future] = None
+        self._sync_lock: typing.Optional[asyncio.Lock] = None
 
         """########### TL ###########"""
         if tl_schemas_path is None:
@@ -107,8 +89,6 @@ class LiteClient:
         else:
             self.schemas = TlGenerator(tl_schemas_path).generate()
         # for better performance:
-        self.ping_sch = self.schemas.get_by_name('tcp.ping')
-        self.pong_sch = self.schemas.get_by_name('tcp.pong')
         self.adnl_query_sch = self.schemas.get_by_name('adnl.message.query')
         self.ls_query_sch = self.schemas.get_by_name('liteServer.query')
 
@@ -116,110 +96,31 @@ class LiteClient:
         self.libs = {}  # library hash : library cell
         self.configs = {}  # key block seqno : config cell
 
-    def encrypt(self, data: bytes) -> bytes:
-        return aes_ctr_encrypt(self.enc_sipher, data)
+    @property
+    def inited(self) -> bool:
+        return self._connection is not None and not self._connection.closed
 
-    def decrypt(self, data: bytes) -> bytes:
-        return aes_ctr_decrypt(self.dec_sipher, data)
-
-    async def _drain(self):
-        try:
-            await self.writer.drain()
-        except ConnectionError:
-            await self.close()
-            raise
-
-    async def send(self, data: bytes, qid: typing.Union[str, int, None]) -> asyncio.Future:
-        future = self.loop.create_future()
-        self.writer.write(data)
-        await self._drain()
-        self.tasks[qid] = future
-        return future
-
-    async def send_and_encrypt(self, data: bytes, qid: str) -> asyncio.Future:
-        if self.writer is None or self._closing:
-            raise LiteClientConnectionError('Connection is closed')
-        future = self.loop.create_future()
-        self.writer.write(self.encrypt(data))
-        await self._drain()
-        self.tasks[qid] = future
-        return future
-
-    async def receive(self, data_len: int) -> bytes:
-        try:
-            return await self.reader.readexactly(data_len)
-        except (ConnectionError, asyncio.IncompleteReadError):
-            await self.close()
-            raise
-
-    async def receive_and_decrypt(self, data_len: int) -> bytes:
-        data = self.decrypt(await self.receive(data_len))
-        return data
-
-    async def listen(self) -> None:
-        try:
-            while True:
-                while not self.tasks:
-                    await asyncio.sleep(self.delta)
-
-                data_len_encrypted = await self.receive(4)
-                data_len = int(self.decrypt(data_len_encrypted)[::-1].hex(), 16)
-
-                self.logger.debug(msg=f'received {data_len // 8} bytes of data')
-
-                data_encrypted = await self.receive(data_len)
-                data_decrypted = self.decrypt(data_encrypted)
-                # check hashsum
-                assert hashlib.sha256(data_decrypted[:-32]).digest() == data_decrypted[-32:], 'incorrect checksum'
-                result = self.deserialize_adnl_query(data_decrypted[:-32])
-
-                if not result:
-                    # for handshake
-                    result = {}
-
-                qid = result.get('query_id', result.get('random_id'))  # return query_id for ordinary requests, random_id for ping-pong requests, None for handshake
-
-                request: asyncio.Future = self.tasks.pop(qid)
-
-                result = result.get('answer', {})
-                if not request.done():
-                    request.set_result(result)
-        except asyncio.CancelledError:
-            pass
-        except (ConnectionResetError, asyncio.IncompleteReadError, ConnectionAbortedError, TimeoutError):
-            return
-        except Exception as e:
-            self.logger.exception('listener crashed')
-            asyncio.create_task(self.close())
-            return
-        finally:
-            self._cancel_all_tasks()
-
-    def _cancel_all_tasks(self):
-        if self.tasks:
-            for fut in list(self.tasks.values()):
-                if fut and not fut.done():
-                    fut: asyncio.Future
-                    # fut.cancel()
-                    fut.set_exception(LiteClientConnectionError('Connection is closed'))
-            self.tasks.clear()
+    def start(self, sync_lock: typing.Optional[asyncio.Lock] = None) -> asyncio.Future:
+        """
+        Connect in background and keep the connection until `.close()`
+        :param sync_lock: clients with a common lock sync one by one, so only the first one syncs from the init block
+        :return: result of the first connection attempt
+        """
+        if self._runner is not None:
+            raise LiteClientError('The client is already connected')
+        self._first_attempt = asyncio.get_running_loop().create_future()
+        self._connected = asyncio.Event()
+        self._sync_lock = sync_lock or asyncio.Lock()
+        self._runner = asyncio.create_task(self._run())
+        return self._first_attempt
 
     async def connect(self) -> None:
-        if self.inited:
-            raise LiteClientError('The client is already connected')
-        self.loop = asyncio.get_running_loop()
-        handshake = self.handshake()
-        self.reader, self.writer = await asyncio.wait_for(
-            asyncio.open_connection(self.server.host, self.server.port),
-            self.timeout
-        )
-        future = await asyncio.wait_for(self.send(handshake, None), self.timeout)
-        self.listener = asyncio.create_task(self.listen())
-        await asyncio.wait_for(future, self.timeout)
-        await self.update_last_blocks()
-        self.pinger = asyncio.create_task(self.ping())
-        self.updater = asyncio.create_task(self.block_updater())
-        self.inited = True
+        first_attempt = self.start()
+        try:
+            await first_attempt
+        except BaseException:
+            await self.close()
+            raise
 
     async def reconnect(self, max_retries: int = 5, retry_delay: int = 2) -> None:
         """
@@ -230,65 +131,122 @@ class LiteClient:
         for attempt in range(max_retries):
             await self.close()
             try:
-                self.logger.info(f"Reconnection attempt {attempt + 1}/{max_retries}")
-                await self.connect()
-                self.logger.info("Successfully reconnected")
-                return  # exit if connection succeeds
+                return await self.connect()
             except Exception as e:
-                self.logger.error(f"Reconnection attempt {attempt + 1}/{max_retries} failed: {type(e)}: {str(e)}")
+                self.logger.error(f'Reconnection attempt {attempt + 1}/{max_retries} failed: {type(e)}: {str(e)}')
                 await asyncio.sleep(retry_delay)
         raise LiteClientError('Failed to reconnect after several attempts')
 
     async def close(self) -> None:
-        current = asyncio.current_task()
-        if self._closing:
+        runner, self._runner = self._runner, None
+        if self._connection is not None:
+            self._connection.close()
+        if runner is None:
             return
-        self._closing = True
-        self._cancel_all_tasks()
-        try:
-            for task_name in ("pinger", "updater", "listener"):
-                task = getattr(self, task_name, None)
-                if task is None:
-                    continue
-                if task is not current and not task.done():
-                    task.cancel()
-                if task is not current:
-                    try:
-                        await asyncio.wait_for(task, timeout=1.0)
-                    except (asyncio.CancelledError, Exception):
-                        pass
-                setattr(self, task_name, None)
-
-            self.inited = False
-            self.tasks.clear()
-            self.reader = None
-            w = self.writer
-            self.writer = None
-            with suppress(Exception):
-                w.close()
-            with suppress(Exception):
-                await asyncio.wait_for(w.wait_closed(), timeout=1.0)
-        finally:
-            self._closing = False
+        if not self._first_attempt.done():
+            self._first_attempt.set_exception(LiteClientConnectionError('Connection is closed'))
+            self._first_attempt.exception()  # mark as retrieved
+        runner.cancel()
+        await asyncio.wait({runner})
         self.logger.info('client has been closed')
 
-    def handshake(self) -> bytes:
-        rand = get_random(160)
-        self.dec_sipher = create_aes_ctr_cipher(rand[0:32], rand[64:80])
-        self.enc_sipher = create_aes_ctr_cipher(rand[32:64], rand[80:96])
-        checksum = hashlib.sha256(rand).digest()
-        shared_key = get_shared_key(self.client.x25519_private.encode(), self.server.x25519_public.encode())
-        init_cipher = create_aes_ctr_cipher(shared_key[0:16] + checksum[16:32], checksum[0:4] + shared_key[20:32])
-        data = aes_ctr_encrypt(init_cipher, rand)
-        return self.server.get_key_id() + self.client.ed25519_public.encode() + checksum + data
+    async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
+        delay = self.MIN_RECONNECT_DELAY
+        while True:
+            started_at = loop.time()
+            try:
+                self._connection = await LiteConnection.open(self.server, self.client, self.timeout, self._on_connection_lost)
+                self.connections_num += 1
+                self._connected.set()
+                block = await self.get_trusted_last_mc_block()
+                if self.last_mc_block is None or not 0 <= self.last_mc_block.seqno - block.seqno < self.MAX_LAG:
+                    await self._set_last_block(block)
+                self._set_healthy(True)
+                if not self._first_attempt.done():
+                    self._first_attempt.set_result(None)
+                await self._follow_blocks()
+            except Exception as e:
+                self.logger.info(f'connection to {self.server.host}:{self.server.port} is lost: {type(e).__name__}: {e}')
+                if not self._first_attempt.done():
+                    self._first_attempt.set_exception(e)
+                    self._first_attempt.exception()  # mark as retrieved
+            finally:
+                if self._connection is not None:
+                    self._connection.close()
+                    self._connection = None
+            if loop.time() - started_at > self.MAX_RECONNECT_DELAY:
+                delay = self.MIN_RECONNECT_DELAY
+            await asyncio.sleep(delay * random.uniform(0.5, 1))
+            delay = min(delay * 2, self.MAX_RECONNECT_DELAY)
 
-    @staticmethod
-    def serialize_packet(data: bytes):
-        result = (len(data) + 64).to_bytes(4, 'little')
-        result += get_random(32)  # nonce
-        result += data  # useful data
-        result += hashlib.sha256(result[4:]).digest()  # hashsum
-        return result
+    def _on_connection_lost(self) -> None:
+        self._connected.clear()
+        self._set_healthy(False)
+
+    def _set_healthy(self, healthy: bool) -> None:
+        if self.healthy != healthy:
+            self.healthy = healthy
+            if self.on_state_change is not None:
+                self.on_state_change(self)
+
+    async def _set_last_block(self, block: BlockIdExt) -> None:
+        self.last_mc_block = block
+        shards = await self.raw_get_all_shards_info(block)
+        self.last_shard_blocks = {
+            wc: BlockIdExt(workchain=wc, seqno=tree.list[0].seq_no, shard=None, root_hash=tree.list[0].root_hash,
+                           file_hash=tree.list[0].file_hash)
+            for wc, tree in shards.items()
+        }
+        self.logger.debug(msg=f'update blocks:\nlast_mc_block: {self.last_mc_block}\nlast_shard_blocks: {self.last_shard_blocks}')
+
+    async def _follow_blocks(self) -> None:
+        loop = asyncio.get_running_loop()
+        updated_at = loop.time()
+        while True:
+            try:
+                if self.healthy:
+                    info = await self.wait_masterchain_seqno(self.last_mc_block.seqno + 1, self.WAIT_BLOCK_MS, 'getMasterchainInfo')
+                else:
+                    info = await self.get_masterchain_info()
+                block = BlockIdExt.from_dict(info['last'])
+                if block.seqno > self.last_mc_block.seqno:
+                    if not self.trust_level:
+                        await self.get_mc_block_proof(known_block=self.last_key_block, target_block=block)
+                    await self._set_last_block(block)
+                elif self.healthy:
+                    await asyncio.sleep(0.5)  # the server returned an older block
+                error = None
+            except LiteClientConnectionError:
+                raise
+            except Exception as e:
+                error = e
+            if error is None or isinstance(error, LiteServerError) and error.is_wait_timeout:
+                updated_at = loop.time()
+                self._set_healthy(True)
+                continue
+            self.logger.debug(f'failed to update the last block: {type(error).__name__}: {error}')
+            failing_time = loop.time() - updated_at
+            if failing_time > self.RECONNECT_AFTER:
+                raise error
+            if failing_time > self.UNHEALTHY_AFTER:
+                self._set_healthy(False)
+            await asyncio.sleep(1)
+
+    async def _get_connection(self) -> LiteConnection:
+        if self._runner is None:
+            raise LiteClientConnectionError('Connection is closed')
+        if not self.inited and self.wait_for_connection:
+            waiter = asyncio.ensure_future(self._connected.wait())
+            try:
+                await asyncio.wait({waiter}, timeout=self.timeout)
+            finally:
+                waiter.cancel()
+        if not self.inited:
+            raise LiteClientConnectionError('No connection to liteserver')
+        return self._connection
+
+    serialize_packet = staticmethod(serialize_packet)
 
     def serialize_adnl_ls_query(self, schema: TlSchema, data: dict) -> typing.Tuple[bytes, str]:
         """
@@ -307,41 +265,35 @@ class LiteClient:
         )
         return res, qid[::-1].hex()
 
-    def deserialize_adnl_query(self, data: bytes) -> dict:
-        return self.schemas.deserialize(data[32:], boxed=True)[0]
-
-    def get_ping_query(self):
-        ping_sch = self.schemas.get_by_name('tcp.ping')
-        query_id = get_random(8)
-        data = self.schemas.serialize(ping_sch, {'random_id': query_id})
-        data = self.serialize_packet(data)
-        ping_result = self.encrypt(data)
-        return ping_result, int.from_bytes(query_id, 'big', signed=True)
-
-    async def ping(self):
-        while True:
-            await asyncio.sleep(3)
-            ping_query, qid = self.get_ping_query()
-            pong = await self.send(ping_query, qid)
-            await pong
-            self.logger.debug(msg=f'ping - pong')
-
-    async def liteserver_query(self, query: bytes, qid: str) -> dict:
-        data = self.serialize_packet(query)
-        resp = await self.send_and_encrypt(data, qid)
-        await asyncio.wait_for(resp, self.timeout)
-        result = resp.result()
+    async def liteserver_query(self, query: bytes, qid: str, timeout: typing.Optional[float] = None) -> dict:
+        connection = await self._get_connection()
+        answer = await connection.query(query, bytes.fromhex(qid), self.timeout if timeout is None else timeout)
+        try:
+            result = self.schemas.deserialize(answer)[0]
+            if not isinstance(result, dict):
+                raise LiteClientError('unknown constructor')
+        except Exception as e:
+            raise LiteClientError(f'Failed to parse liteserver answer: {e}') from e
 
         if 'code' in result and 'message' in result:
-            raise LiteServerError(result["code"], result["message"])
-
-        return resp.result()
+            raise LiteServerError(result['code'], result['message'])
+        return result
 
     async def liteserver_request(self, tl_schema_name: str, data: dict) -> dict:
         schema = self.schemas.get_by_name('liteServer.' + tl_schema_name)
         self.logger.info(msg=f'requesting {tl_schema_name} with provided data {data}')
         data, qid = self.serialize_adnl_ls_query(schema, data)
-        return await self.liteserver_query(data, qid)
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        try:
+            return await self.liteserver_query(data, qid)
+        except LiteClientConnectionError:
+            started_at = None
+            raise
+        finally:
+            if started_at is not None:
+                latency = loop.time() - started_at
+                self.latency = latency if self.latency is None else self.latency * 0.8 + latency * 0.2
 
     @staticmethod
     def pack_block_id_ext(**kwargs):
@@ -353,35 +305,15 @@ class LiteClient:
             kwargs['file_hash'] = kwargs['file_hash'].hex()
         return {'id': {'workchain': kwargs['wc'], 'shard': kwargs['shard'], 'seqno': kwargs['seqno'], 'root_hash': kwargs['root_hash'], 'file_hash': kwargs['file_hash']}}
 
-    async def get_trusted_last_mc_block(self):
+    async def get_trusted_last_mc_block(self) -> BlockIdExt:
         last_block = BlockIdExt.from_dict((await self.get_masterchain_info())['last'])
         if self.trust_level:
             return last_block
-        if not self.last_key_block:
-            await sync(client=self, init_block=self.init_key_block, to_block=last_block)
+        async with self._sync_lock or asyncio.Lock():
+            if not self.last_key_block:
+                await sync(client=self, init_block=self.init_key_block, to_block=last_block)
         await self.get_mc_block_proof(known_block=self.last_key_block, target_block=last_block)
         return last_block
-
-    async def update_last_blocks(self):
-        self.last_mc_block = await self.get_trusted_last_mc_block()
-        shards = await self.raw_get_all_shards_info(self.last_mc_block)
-        shard_result = {}
-        for k, v in shards.items():
-            shard: ShardDescr = v.list[0]
-            shard_result[k] = BlockIdExt(workchain=k, seqno=shard.seq_no, shard=None, root_hash=shard.root_hash,
-                                         file_hash=shard.file_hash)
-        self.last_shard_blocks = shard_result
-        self.logger.debug(msg=f'update blocks:\nlast_mc_block: {self.last_mc_block}\nlast_shard_blocks: {self.last_shard_blocks}')
-
-    async def block_updater(self):
-        if self.last_mc_block is None:
-            self.last_mc_block = await self.get_trusted_last_mc_block()
-        while True:
-            try:
-                await self.wait_masterchain_seqno(self.last_mc_block.seqno + 1, timeout_ms=10000, schema_name='getMasterchainInfo', data={})
-            except asyncio.TimeoutError:
-                continue
-            await self.update_last_blocks()
 
     async def get_masterchain_info(self):
         return await self.liteserver_request('getMasterchainInfo', {})
@@ -398,7 +330,7 @@ class LiteClient:
                                              )
              }
         )
-        return await self.liteserver_query(data, qid[::-1].hex())
+        return await self.liteserver_query(data, qid[::-1].hex(), timeout_ms / 1000 + min(self.timeout, 5))
 
     async def wait_masterchain_seqno(self, seqno: int, timeout_ms: int, schema_name: str, data: dict = None):
         if data is None:
@@ -1043,7 +975,10 @@ class LiteClient:
         best_key = None
         best_key_ts = 0
         while last_proved != target_block:
-            _, last_proved, key, key_ts = await self.raw_get_mc_block_proof(last_proved, target_block, return_best_key_block)
+            _, proved, key, key_ts = await self.raw_get_mc_block_proof(last_proved, target_block, return_best_key_block)
+            if proved == last_proved:
+                raise ProofError(f'liteserver cannot prove block {target_block}')
+            last_proved = proved
             if return_best_key_block:
                 best_key, best_key_ts = choose_key_block(best_key, best_key_ts, key, key_ts)
             self.logger.debug(msg=f'PROOF BLOCKS\nproved: {last_proved}')
