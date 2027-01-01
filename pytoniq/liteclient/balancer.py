@@ -81,7 +81,6 @@ class LiteBalancer:
                 self._alive_peers.add(i)
         await self._find_archives()
         self._checker = asyncio.create_task(self._check_peers())
-        self._delete_unsync_peers()
         self.inited = True
 
     async def _find_archives(self):
@@ -150,7 +149,6 @@ class LiteBalancer:
         while True:
             await asyncio.sleep(3)
             for i, client in enumerate(self._peers):
-                self._delete_unsync_peers()
                 client: LiteClient
                 if client.inited:
                     if self._check_errors(client):
@@ -177,7 +175,7 @@ class LiteBalancer:
 
     def _build_priority_list(self, only_archive: bool = False):
         sorted_peers = sorted(
-            list(self._alive_peers) if not only_archive else list(self._archival_peers),
+            self._get_available_peers(only_archive),
             key=lambda e: (self._mc_blocks.get(e, 0), -self._av_resp_time.get(e, self.timeout * 1000)),
             reverse=True
         )  # first peers are with biggest masterchain seqno and lowest avg time response
@@ -226,34 +224,31 @@ class LiteBalancer:
             return 0
         return seqnos[len(seqnos) * 2 // 3]  # block that knows at least 2/3 liteservers
 
-    def _delete_unsync_peers(self):
+    def _get_available_peers(self, only_archive: bool = False) -> typing.Set[int]:
+        if only_archive:
+            return self._archival_peers & self._alive_peers
         cons_block = self._find_consensus_block()
-        for i in list(self._alive_peers):
-            if self._mc_blocks.get(i, 0) < cons_block:
-                self._alive_peers.discard(i)
+        synced_peers = {i for i in self._alive_peers if self._mc_blocks.get(i, 0) >= cons_block}
+        return synced_peers or self._alive_peers
 
     async def execute_method(self, method_name_: str, *args, **kwargs) -> typing.Union[dict, typing.Any]:
         only_archive = kwargs.pop('only_archive', False)
         choose_random = kwargs.pop('choose_random', False)
-        retry = False
-        i = 0
-        while i < self.max_retries or retry:
-            retry = False
-
+        for _ in range(self.max_retries * self.peers_num):
             if not len(self._alive_peers):
                 raise BalancerError(f'have no alive peers')
 
             if only_archive and choose_random:
                 raise BalancerError('Currently you cant execute method for both random and archive peer')
 
-            if only_archive and not len(self._archival_peers):
+            if only_archive and not self._get_available_peers(only_archive):
                 await self._find_archives()  # give one more chance to find
-                if not len(self._archival_peers):
+                if not self._get_available_peers(only_archive):
                     raise BalancerError(f'have no alive archive peers')
 
             self._update_mc_seqnos()
             if choose_random:
-                ind = random.choice(list(self._alive_peers))
+                ind = random.choice(list(self._get_available_peers()))
             else:
                 ind = self._choose_peer(only_archive)
             peer: LiteClient = self._peers[ind]
@@ -279,11 +274,10 @@ class LiteBalancer:
                 raise e
             except ConnectionError:  # if socket is dead we just try another peer and somewhere in future will reconnect to this one
                 self._alive_peers.discard(ind)
-                retry = True
                 continue
             finally:
                 self._current_req_num[ind] -= 1
-        raise asyncio.TimeoutError()
+        raise BalancerError('request failed on all peers')
 
     @staticmethod
     def _get_args(locals_: dict):
@@ -468,13 +462,14 @@ class LiteBalancer:
         raise exc  # raise last exception
 
     async def close_all(self):
+        while not self._checker.done():
+            self._checker.cancel()
+            await asyncio.sleep(0)
+        self._alive_peers.clear()
         for peer in self._peers:
             self._check_errors(peer)
             if peer.inited:
                 await peer.close()
-        self._checker.cancel()
-        while not self._checker.done():
-            await asyncio.sleep(0)
         self.inited = False
 
     async def close(self):
