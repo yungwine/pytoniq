@@ -20,7 +20,7 @@ jobs:
     - uses: actions/checkout@v4
     - uses: actions/setup-python@v5
       with:
-        python-version: [ "." ]
+        python-version: '3.11'
     - run: pip install --no-cache-dir "${{ matrix.version }}"
     - run: |
         cp netcheck/soak.py $RUNNER_TEMP && cd $RUNNER_TEMP
