@@ -282,11 +282,12 @@ class AdnlTransport:
         if peer:
             self.logger.debug(f'Received message {message} from peer {peer.get_key_id().hex()}')
         if message['@type'] == 'adnl.message.answer':
-            future = self.tasks.pop(message.get('query_id'))
-            future.set_result(message['answer'])
+            future = self.tasks.pop(message.get('query_id'), None)
+            if future is not None and not future.done():
+                future.set_result(message['answer'])
         elif message['@type'] == 'adnl.message.confirmChannel':
-            if message.get('peer_key') in self.tasks:
-                future = self.tasks.pop(message.get('peer_key'))
+            future = self.tasks.pop(message.get('peer_key'), None)
+            if future is not None and not future.done():
                 future.set_result(message)
         elif message['@type'] == 'adnl.message.query':
             if peer is None:
