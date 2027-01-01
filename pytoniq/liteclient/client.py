@@ -620,10 +620,10 @@ class LiteClient:
             raise ImportError('pytvm is required to run get method locally. Use `pip install "pytoniq[tvm]"` or `pip install pytvm`')
         if isinstance(address, Address):
             address = address.to_str()
-        _, account, (shard_state_boc, mc_state_boc) = await self._get_account_state_with_proofs(address, block)
-        state = account.account.storage.state
-        if state.type_ != 'account_active':
+        _, account, proofs = await self._get_account_state_with_proofs(address, block)
+        if account is None or account.account.storage.state.type_ != 'account_active':
             raise RunGetMethodError(address=address, method=method, exit_code=-256)
+        shard_state_boc, mc_state_boc = proofs
         emulator = TvmEmulator(
             code=account.account.storage.state.state_init.code,
             data=account.account.storage.state.state_init.data

@@ -158,6 +158,17 @@ async def test_unknown_library(client, server):
 
 
 @pytest.mark.asyncio
+async def test_nonexistent_account(client, server, monkeypatch):
+    async def request(method: str, data: dict):
+        return await server.request(method, data) | {'state': b''}
+
+    monkeypatch.setattr(client, 'liteserver_request', request)
+    with pytest.raises(RunGetMethodError) as error:
+        await client.run_get_method_local(ADDRESS, 'config', [])
+    assert error.value.exit_code == -256
+
+
+@pytest.mark.asyncio
 async def test_parallel_calls(client, server, monkeypatch):
     async def request(method: str, data: dict):
         await asyncio.sleep(0)
