@@ -110,9 +110,10 @@ class LiteBalancer:
 
     async def _connect_to_peer(self, client: LiteClient):
         self._check_errors(client)
-        if client.listener is not None and not client.listener.done():
-            client.listener.cancel()
-            while not client.listener.done():
+        listener = client.listener
+        if listener is not None and not listener.done():
+            listener.cancel()
+            while not listener.done():
                 await asyncio.sleep(0)
         try:
             if client.trust_level >= 1:

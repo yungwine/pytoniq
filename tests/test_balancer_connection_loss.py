@@ -172,3 +172,30 @@ async def test_no_retries_on_close(balancer, servers):
     with pytest.raises(BalancerError):
         await asyncio.wait_for(request, 1)
     assert servers[1].queries == 0
+
+
+@pytest.mark.asyncio
+async def test_reconnect_after_all_connections_lost(balancer, servers, monkeypatch):
+    async def block_updater(self):
+        self.tasks['next block'] = self.loop.create_future()
+        await self.tasks['next block']
+
+    monkeypatch.setattr(LiteClient, 'block_updater', block_updater)
+    for peer in balancer._peers:
+        peer.updater.cancel()
+        peer.updater = asyncio.create_task(peer.block_updater())
+
+    # connections are lost while the checker waits for a ping answer from the first peer
+    servers[0].silent = True
+    queries = servers[0].queries
+    while servers[0].queries == queries:
+        await asyncio.sleep(0.01)
+    for server in servers:
+        for writer in server.writers:
+            writer.transport.abort()
+    servers[0].silent = False
+
+    await asyncio.sleep(4)
+    assert not balancer._checker.done()
+    assert balancer.alive_peers_num == 2
+    assert all(peer.inited for peer in balancer._peers)
