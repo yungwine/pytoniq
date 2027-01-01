@@ -168,12 +168,54 @@ async def test_nonexistent_account(client, server, monkeypatch):
     assert error.value.exit_code == -256
 
 
-@pytest.mark.asyncio
-async def test_parallel_calls(client, server, monkeypatch):
+@pytest.fixture
+def slow_client(client, server, monkeypatch):
     async def request(method: str, data: dict):
-        await asyncio.sleep(0)
-        return await server.request(method, data)
+        result = await server.request(method, data)
+        await asyncio.sleep(0.01)
+        return result
 
     monkeypatch.setattr(client, 'liteserver_request', request)
-    results = await asyncio.gather(*[client.run_get_method_local(ADDRESS, 'config', []) for _ in range(3)])
-    assert [result[0].hash for result in results] == [CONFIG.hash] * 3
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('server', [LIBRARY_CODE], indirect=True)
+async def test_parallel_calls(slow_client, server):
+    results = await asyncio.gather(*[slow_client.run_get_method_local(ADDRESS, 'config', []) for _ in range(100)])
+    assert [result[0].hash for result in results] == [CONFIG.hash] * 100
+    assert server.requests == ['getAccountState', 'getConfigAll', 'getLibraries']
+    assert not slow_client._shared_requests
+
+    await slow_client.run_get_method_local(ADDRESS, 'config', [])
+    assert server.requests.count('getAccountState') == 2
+
+
+@pytest.mark.asyncio
+async def test_parallel_calls_on_different_blocks(slow_client, server):
+    slow_client.trust_level = 2
+    other_block = BlockIdExt(-1, None, 100, server.block_id.root_hash, b'\x01' * 32)
+    await asyncio.gather(*[slow_client.run_get_method_local(ADDRESS, 'config', [], block)
+                           for block in (server.block_id, other_block) for _ in range(5)])
+    assert server.requests == ['getAccountState'] * 2 + ['getConfigAll']
+
+
+@pytest.mark.asyncio
+async def test_parallel_calls_error(slow_client, server):
+    server.config_state = make_state(make_config(1), server.account)
+    results = await asyncio.gather(*[slow_client.run_get_method_local(ADDRESS, 'config', []) for _ in range(5)],
+                                   return_exceptions=True)
+    assert [type(result) for result in results] == [ProofError] * 5
+
+    server.config_state = server.state
+    assert (await slow_client.run_get_method_local(ADDRESS, 'config', []))[0].hash == CONFIG.hash
+
+
+@pytest.mark.asyncio
+async def test_parallel_calls_cancel(slow_client, server):
+    first, second = [asyncio.create_task(slow_client.run_get_method_local(ADDRESS, 'config', [])) for _ in range(2)]
+    await asyncio.sleep(0.005)
+    first.cancel()
+    assert (await second)[0].hash == CONFIG.hash
+    assert first.cancelled()
+    assert server.requests.count('getAccountState') == 1
